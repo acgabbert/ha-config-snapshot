@@ -1,0 +1,46 @@
+name: tests
+
+# Unit tests for the importer, the runtime statistics, and the audits. The
+# tests are synthetic (no backup, no snapshot data), so they need no secrets.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  unittest:
+    # Same runner choice as gitleaks.yml: GitHub-hosted by default, or the
+    # CI_RUNS_ON repository variable as a JSON runs-on value.
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '"ubuntu-latest"') }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      # In a container so a self-hosted runner needs nothing beyond Docker.
+      # Only PyYAML is installed: securetar is
+      # for protected backups, which the tests don't use. The checkout is
+      # mounted read-only; the tests write only to temporary directories.
+      - name: Run tests
+        run: |
+          docker run --rm \
+            -e PYTHONDONTWRITEBYTECODE=1 \
+            -e PIP_DISABLE_PIP_VERSION_CHECK=1 \
+            -v "$GITHUB_WORKSPACE:/repo:ro" -w /repo \
+            python:3.13-slim \
+            sh -c 'pip install --quiet --root-user-action=ignore PyYAML==6.0.2 &&
+                   python -m unittest discover -s tests -v'
+
+      # As in gitleaks.yml: don't leave the snapshot behind on a persistent runner.
+      - name: Remove the checkout
+        if: always() && runner.environment == 'self-hosted'
+        run: find "$GITHUB_WORKSPACE" -mindepth 1 -delete

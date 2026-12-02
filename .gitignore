@@ -35,6 +35,9 @@ secrets.yaml
 !/config/packages/**/*.yml
 !/config/blueprints/**/*.yaml
 !/config/blueprints/**/*.yml
+# ESPHome device configs and shared packages (written only with --esphome).
+!/config/esphome/**/*.yaml
+!/config/esphome/**/*.yml
 !/config/custom_components/*/manifest.json
 !/config/.storage/core.device_registry
 !/config/.storage/core.entity_registry
@@ -50,5 +53,9 @@ secrets.yaml
 !/config/.storage/lovelace.*
 !/config/.storage/lovelace_dashboards
 !/config/.storage/lovelace_resources
-# Re-ignore after the broad *.yaml include.
+# Re-ignore after the broad *.yaml includes. The importer never writes these;
+# this is a second net.
 /config/secrets.yaml
+/config/esphome/**/secrets.yaml
+/config/esphome/**/.*/
+/config/esphome/archive/

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterator
@@ -37,15 +38,40 @@ ENTITY_DOMAINS = frozenset(
     """.split()
 )
 
+# Actions (services) that entity domains provide. Inside a template, a string
+# such as 'cover.open_cover' (a templated action chosen in `variables:`) has
+# the shape of an entity ID; a match whose object ID is one of these names and
+# that is not in the entity registry is read as an action, not an entity.
+ENTITY_SERVICES = frozenset(
+    """
+    turn_on turn_off toggle reload
+    open_cover close_cover stop_cover toggle_cover set_cover_position
+    open_cover_tilt close_cover_tilt stop_cover_tilt toggle_cover_tilt
+    set_cover_tilt_position
+    lock unlock
+    open_valve close_valve stop_valve set_valve_position
+    press select_option select_first select_last select_next select_previous
+    set_value increment decrement
+    set_temperature set_hvac_mode set_preset_mode set_fan_mode set_humidity
+    set_percentage set_direction oscillate increase_speed decrease_speed
+    media_play media_pause media_stop media_play_pause media_next_track
+    media_previous_track volume_set volume_up volume_down volume_mute
+    play_media select_source
+    send_command
+    alarm_arm_home alarm_arm_away alarm_arm_night alarm_disarm
+    """.split()
+)
+
 # Entities HA creates without a registry entry.
 BUILTIN_ENTITIES = frozenset({"zone.home", "sun.sun"})
 
 ENTITY_ID_RE = re.compile(r"^[a-z0-9_]+\.[a-z0-9_]+$")
 _DOMAIN_ALT = "|".join(sorted(ENTITY_DOMAINS, key=len, reverse=True))
-# The lookbehind keeps "binary_sensor.x" from also matching as "sensor.x".
+# The lookbehind keeps "binary_sensor.x" from also matching as "sensor.x", and
+# skips path and host segments such as "/local/light.html" or "www.light.com".
 # "states.sensor.x" is consumed whole, yielding "sensor.x".
 ENTITY_IN_TEXT_RE = re.compile(
-    rf"(?<![\w])(?:states\.)?((?:{_DOMAIN_ALT})\.[a-z0-9_]+)(?![\w(])"
+    rf"(?<![\w./])(?:states\.)?((?:{_DOMAIN_ALT})\.[a-z0-9_]+)(?![\w(])"
 )
 DEVICE_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 
@@ -56,8 +82,12 @@ NON_REFERENCE_KEYS = frozenset(
         "action",
         "alias",
         "condition",  # condition type, e.g. zone.occupancy_is_not_detected
+        "default_entity_id",  # the entity's own ID, where it is defined
         "description",
         "domain",
+        # recorder/logbook/history include and exclude patterns, e.g.
+        # sensor.foo_target_?_*; a glob is not an entity ID.
+        "entity_globs",
         "icon",
         "id",
         "name",
@@ -314,7 +344,9 @@ def reference_sources() -> Iterator[tuple[str, object, callable]]:
 
 @dataclass(frozen=True)
 class Reference:
-    kind: str  # "entity", "device", or "area"
+    # "entity", "device", "area", or "entity_registry_id" (a registry ID that
+    # resolves to no entity; resolved ones are yielded as "entity").
+    kind: str
     target: str
     file: str
     line: int
@@ -332,9 +364,16 @@ def _fmt_path(path: tuple) -> str:
 def iter_references() -> Iterator[Reference]:
     """Every entity, device, and area reference in the snapshot.
 
+    Device triggers, conditions, and actions name their entity by registry ID
+    (32 hex characters under `entity_id:`). Those are resolved through the
+    entity registry and yielded as entity references; one that resolves to
+    nothing is yielded with kind "entity_registry_id".
+
     Blueprint definitions are not scanned (their entity IDs are selectors and
     examples); blueprint *uses* in automations.yaml are, through their inputs.
     """
+    registry = entity_registry()
+    by_registry_id = {e["id"]: eid for eid, e in registry.items()}
     for file, root, owner_fn in reference_sources():
         for s in iter_scalars(root, file):
             if s.tag != "tag:yaml.org,2002:str" or not s.value:
@@ -354,6 +393,15 @@ def iter_references() -> Iterator[Reference]:
                 continue
             owner = owner_fn(parent_path)
             where = _fmt_path(parent_path[1:])
+            if key == "entity_id" and DEVICE_ID_RE.match(s.value):
+                resolved = by_registry_id.get(s.value)
+                if resolved:
+                    yield Reference("entity", resolved, file, s.line, owner, where)
+                else:
+                    yield Reference(
+                        "entity_registry_id", s.value, file, s.line, owner, where
+                    )
+                continue
             if key and "device" in key and DEVICE_ID_RE.match(s.value):
                 yield Reference("device", s.value, file, s.line, owner, where)
                 continue
@@ -361,7 +409,13 @@ def iter_references() -> Iterator[Reference]:
                 yield Reference("area", s.value, file, s.line, owner, where)
                 continue
             for m in ENTITY_IN_TEXT_RE.finditer(s.value):
-                yield Reference("entity", m.group(1), file, s.line, owner, where)
+                target = m.group(1)
+                if (
+                    target.split(".", 1)[1] in ENTITY_SERVICES
+                    and target not in registry
+                ):
+                    continue  # an action name, e.g. a templated action variable
+                yield Reference("entity", target, file, s.line, owner, where)
 
 
 # --- Action (service) calls ---------------------------------------------------
@@ -409,6 +463,23 @@ def iter_action_calls() -> Iterator[ActionCall]:
             )
 
 
+def usage() -> dict[str, set[str]]:
+    """{entity_id: owners that reference it, or call it as a script action}.
+
+    A script calling itself is not a use.
+    """
+    used: dict[str, set[str]] = defaultdict(set)
+    for r in iter_references():
+        if r.kind == "entity":
+            used[r.target].add(r.owner)
+    for c in iter_action_calls():
+        if c.domain == "script":
+            used[c.target].add(c.owner)
+    for target in list(used):
+        used[target].discard(target)
+    return used
+
+
 def config_entries() -> list[dict]:
     path = STORAGE / "core.config_entries.summary.json"
     if not path.exists():
@@ -446,3 +517,150 @@ def mobile_app_notify_services() -> dict[str, dict]:
         if any(i[0] == "mobile_app" for i in d.get("identifiers", [])) and d.get("name"):
             out[f"mobile_app_{slugify(d['name'])}"] = d
     return out
+
+
+# --- Loading and describing automations -------------------------------------
+
+NO_AREA = "(no area)"
+
+
+class _TagLoader(yaml.SafeLoader):
+    """SafeLoader that keeps custom tags (!secret, !input, !include) as text."""
+
+
+_TagLoader.add_multi_constructor(
+    "!", lambda loader, suffix, node: f"!{suffix} {getattr(node, 'value', '')}"
+)
+
+
+def load_yaml(name: str):
+    path = CONFIG / name
+    if not path.exists():
+        return None, None
+    text = path.read_text(encoding="utf-8")
+    return yaml.load(text, Loader=_TagLoader), yaml.compose(text, Loader=yaml.SafeLoader)
+
+
+def as_list(value) -> list:
+    if value is None:
+        return []
+    return value if isinstance(value, list) else [value]
+
+
+def code(values) -> str:
+    return ", ".join(f"`{v}`" for v in values)
+
+
+class Names:
+    """Turns registry IDs into readable labels."""
+
+    def __init__(self, entities, devices, areas, entries):
+        self.entities = entities
+        self.devices = devices
+        self.areas = areas
+        self.entries = entries
+        self.by_registry_id = {e["id"]: eid for eid, e in entities.items()}
+
+    def device(self, device_id: str) -> str:
+        d = self.devices.get(device_id)
+        if not d:
+            return f"missing device `{device_id[:8]}…`"
+        return d.get("name_by_user") or d.get("name") or device_id
+
+    def entity(self, value: str) -> str:
+        """An entity ID, or a registry ID (as device triggers use) resolved to one."""
+        if DEVICE_ID_RE.match(value):
+            return self.by_registry_id.get(value, f"missing registry ID {value[:8]}…")
+        return value
+
+    def entry(self, entry_id: str | None) -> str:
+        e = self.entries.get(entry_id or "")
+        return e["domain"] if e else ""
+
+    def area(self, area_id: str | None) -> str:
+        a = self.areas.get(area_id or "")
+        return a["name"] if a else NO_AREA
+
+
+def fmt_for(value) -> str:
+    if isinstance(value, dict):
+        h, m, s = (int(value.get(k, 0) or 0) for k in ("hours", "minutes", "seconds"))
+        return f"{h}:{m:02d}:{s:02d}"
+    return str(value)
+
+
+def describe_trigger(t, names: Names) -> str:
+    """One line for one trigger, e.g. "state `light.x` → on, for 0:05:00"."""
+    if not isinstance(t, dict):
+        return str(t)
+    platform = t.get("trigger") or t.get("platform") or "?"
+    parts: list[str] = []
+
+    def entities_of(value) -> str:
+        return code(names.entity(v) for v in as_list(value))
+
+    if platform in ("state", "numeric_state"):
+        parts.append(entities_of(t.get("entity_id")))
+        if t.get("attribute"):
+            parts.append(f"attribute {t['attribute']}")
+        if "from" in t:
+            parts.append(f"from {t['from']}")
+        if "to" in t:
+            parts.append(f"→ {', '.join(map(str, as_list(t['to'])))}" if t["to"] is not None
+                         else "→ any")
+        for key in ("above", "below"):
+            if key in t:
+                parts.append(f"{key} {t[key]}")
+    elif platform == "device":
+        what = " ".join(str(t[k]) for k in ("type", "subtype") if t.get(k))
+        parts.append(f"{names.device(t.get('device_id', ''))}: {t.get('domain', '')} {what}".strip())
+        if t.get("entity_id"):
+            parts.append(entities_of(t["entity_id"]))
+    elif platform == "time":
+        parts.append(", ".join(
+            f"`{v}`" if ENTITY_ID_RE.match(str(v)) else str(v)
+            for v in as_list(t.get("at"))
+        ))
+    elif platform == "time_pattern":
+        parts.append(" ".join(f"{k}={t[k]}" for k in ("hours", "minutes", "seconds") if k in t))
+    elif platform == "sun":
+        parts.append(str(t.get("event", "")))
+        if t.get("offset"):
+            parts.append(f"offset {t['offset']}")
+    elif platform == "homeassistant":
+        parts.append(str(t.get("event", "")))
+    elif platform == "event":
+        parts.append(", ".join(map(str, as_list(t.get("event_type")))))
+    elif platform == "mqtt":
+        parts.append(f"topic {t.get('topic', '')}")
+    elif platform == "zone":
+        parts.append(f"{entities_of(t.get('entity_id'))} {t.get('event', '')} {t.get('zone', '')}")
+    elif platform == "template":
+        parts.append("template")
+    elif platform == "webhook":
+        pass  # the webhook ID is redacted and is not shown
+    elif "." in platform:
+        # New-style triggers: `trigger: light.turned_off` with target and options.
+        target = t.get("target") or {}
+        if isinstance(target, dict):
+            for key in ("entity_id", "device_id", "area_id"):
+                for v in as_list(target.get(key)):
+                    parts.append(
+                        f"`{names.entity(v)}`" if key == "entity_id"
+                        else names.device(v) if key == "device_id" else names.area(v)
+                    )
+        options = t.get("options") or {}
+        if isinstance(options, dict):
+            for key, v in options.items():
+                if key == "for":
+                    parts.append(f"for {fmt_for(v)}")
+                elif key in ("zone", "entity_id"):
+                    parts.append(entities_of(v))
+                elif key in ("event_type", "behavior"):
+                    parts.append(f"{key} {', '.join(map(str, as_list(v)))}")
+    if platform in ("state", "numeric_state", "zone", "device") and t.get("for"):
+        parts.append(f"for {fmt_for(t['for'])}")
+    text = f"{platform} " + ", ".join(p for p in parts if p)
+    if t.get("enabled") is False:
+        text += " *(disabled)*"
+    return text.strip()

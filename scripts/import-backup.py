@@ -10,6 +10,14 @@ It never writes to Home Assistant and never uses the network. Archive members
 are read into memory by name and written only to allowlisted output paths;
 nothing is extracted to disk by its archive path.
 
+With --esphome, ESPHome device configurations under /config/esphome are
+captured too (see select_esphome) and scanned with extra ESPHome rules.
+
+With --stats, the same archive pass also copies the recorder database to the
+temporary directory (never the checkout), and after a successful import
+scripts/runtime_stats.py writes aggregate reports to stats/. A problem with
+the statistics never fails the import.
+
 The archive layout (inner archive name, member prefix) is a Home Assistant
 implementation detail. If it does not match what this script expects, the
 script fails without writing anything.
@@ -35,6 +43,7 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_OUTPUT = REPO_ROOT / "config"
+DEFAULT_STATS_OUTPUT = REPO_ROOT / "stats"
 
 # --- Archive layout ---------------------------------------------------------
 
@@ -42,6 +51,10 @@ BACKUP_METADATA = "backup.json"
 INNER_ARCHIVE_NAMES = ("homeassistant.tar.gz", "homeassistant.tar")
 INNER_PREFIX = "data/"  # /config inside the core archive
 MAX_MEMBER_BYTES = 50 * 1024 * 1024
+# Recorder database members copied to disk with --stats. Never candidates for
+# config/, never held in memory.
+RECORDER_MEMBERS = ("home-assistant_v2.db", "home-assistant_v2.db-wal")
+COPY_CHUNK = 1024 * 1024
 
 # --- Allowlist (paths relative to /config) ----------------------------------
 
@@ -80,6 +93,12 @@ CONFIG_ENTRY_FIELDS = ("entry_id", "domain", "title", "source", "disabled_by")
 CUSTOM_COMPONENT_MANIFEST = re.compile(r"^custom_components/([^/]+)/manifest\.json$")
 MANIFEST_FIELDS = ("domain", "name", "version", "documentation", "issue_tracker")
 
+# ESPHome device configurations, captured only with --esphome. Top-level
+# device YAMLs and shared package directories; hidden directories and the
+# dashboard's archive/ (configs of deleted devices) are skipped.
+ESPHOME_DIR = "esphome/"
+ESPHOME_SKIP_DIRS = ("archive",)
+
 # Never captured, whatever an !include or glob resolves to.
 NEVER = (
     "secrets.yaml",
@@ -88,6 +107,7 @@ NEVER = (
     ".storage/onboarding",
     ".storage/core.config",
     ".cloud/*",
+    "esphome/.esphome/*",  # build output, compiled firmware, device state
 )
 
 # --- Normalization ----------------------------------------------------------
@@ -141,6 +161,19 @@ COORD_RE = re.compile(
     re.IGNORECASE,
 )
 SAFE_VALUE_RE = re.compile(r"""^\s*(!secret\b|!env_var\b|["']?\{\{|["']?\{%|null\b|~|["']{2}\s*,?$|$)""")
+
+# ESPHome files only. Any key named like a credential: covers the API
+# encryption `key:`, `ota_password`-style substitutions, and `wifi_psk`, which
+# SECRET_KEY_RE's exact names miss. A value that is wholly one substitution
+# reference (${name}) is safe; the substitution's own definition is scanned.
+ESPHOME_SECRET_KEY_RE = re.compile(
+    r"""(?<![\w-])["']?(?P<key>[\w-]*(?:password|passwd|key|secret|token|psk))["']?\s*:\s*(?P<val>.*)$""",
+    re.IGNORECASE,
+)
+ESPHOME_SUBSTITUTION_RE = re.compile(r"""^\s*(?P<q>["']?)\$\{\w+\}(?P=q)\s*(#.*)?$""")
+# ESPHome `pin:` names a GPIO, not a code: GPIO12, D5, A0, or a pin number.
+# Only these shapes are accepted, so anything else under `pin:` still fails.
+ESPHOME_PIN_RE = re.compile(r"""^\s*(?P<q>["']?)(?:GPIO\d{1,2}|[DA]\d{1,2}|\d{1,2})(?P=q)\s*(#.*)?$""", re.IGNORECASE)
 
 # Personal identifiers with no audit value, always redacted. Emails get a
 # stable hashed placeholder so the same address still matches across files.
@@ -211,12 +244,16 @@ def open_inner(inner_path: Path, protected: bool, password: str | None):
     return SecureTarFile(inner_path, "r", key=password_to_key(password), gzip=gzip)
 
 
-def read_config_tree(inner) -> tuple[dict[str, bytes], list[str]]:
+def read_config_tree(inner, recorder_dir: Path | None = None) -> tuple[dict[str, bytes], list[str]]:
     """Read candidate files under INNER_PREFIX into memory.
 
     Returns (files, all_paths): files maps /config-relative paths to bytes for
     every file that could be on the allowlist; all_paths lists every regular
     file seen, for the ignored-paths report.
+
+    With recorder_dir, the recorder database members are also copied there in
+    chunks. They are written under fixed names, never added to files, and
+    never become candidates for config/.
     """
     files: dict[str, bytes] = {}
     all_paths: list[str] = []
@@ -229,6 +266,12 @@ def read_config_tree(inner) -> tuple[dict[str, bytes], list[str]]:
                 continue
             rel = name[len(INNER_PREFIX):]
             all_paths.append(rel)
+            if recorder_dir is not None and rel in RECORDER_MEMBERS:
+                fileobj = tar.extractfile(member)
+                if fileobj is not None:
+                    with fileobj, open(recorder_dir / rel, "wb") as dst:
+                        shutil.copyfileobj(fileobj, dst, COPY_CHUNK)
+                continue
             if not is_candidate(rel) or member.size > MAX_MEMBER_BYTES:
                 continue
             fileobj = tar.extractfile(member)
@@ -258,6 +301,21 @@ def is_never(rel: str) -> bool:
 
 
 # --- Selection --------------------------------------------------------------
+
+
+def select_esphome(files: dict[str, bytes]) -> list[str]:
+    """ESPHome YAMLs under esphome/, minus hidden and skipped directories."""
+    out = []
+    for rel in files:
+        if not rel.startswith(ESPHOME_DIR) or not rel.endswith(YAML_SUFFIXES) or is_never(rel):
+            continue
+        parts = rel[len(ESPHOME_DIR):].split("/")
+        if any(part.startswith(".") for part in parts):
+            continue
+        if len(parts) > 1 and parts[0] in ESPHOME_SKIP_DIRS:
+            continue
+        out.append(rel)
+    return out
 
 
 def resolve_includes(files: dict[str, bytes]) -> set[str]:
@@ -378,8 +436,19 @@ def redact_personal(data: bytes) -> tuple[bytes, dict[str, int]]:
     return text.encode(), counts
 
 
+def is_safe_value(key: str, val: str, esphome: bool) -> bool:
+    if SAFE_VALUE_RE.match(val):
+        return True
+    if not esphome:
+        return False
+    if key.lower() == "pin" and ESPHOME_PIN_RE.match(val):
+        return True
+    return bool(ESPHOME_SUBSTITUTION_RE.match(val))
+
+
 def scan_and_redact(path: str, data: bytes, redact_webhooks: bool) -> tuple[bytes, list[Finding], int]:
     findings: list[Finding] = []
+    esphome = path.startswith(ESPHOME_DIR)
     redacted = 0
     lines = data.decode("utf-8", errors="replace").splitlines(keepends=True)
     for i, line in enumerate(lines, start=1):
@@ -398,7 +467,9 @@ def scan_and_redact(path: str, data: bytes, redact_webhooks: bool) -> tuple[byte
         lines[i - 1] = line
 
         m = SECRET_KEY_RE.search(line)
-        if m and not SAFE_VALUE_RE.match(m["val"]):
+        if esphome:
+            m = m or ESPHOME_SECRET_KEY_RE.search(line)
+        if m and not is_safe_value(m["key"], m["val"], esphome):
             findings.append(Finding(path, i, f"literal {m['key'].lower()}"))
         if AUTH_HEADER_RE.search(line):
             findings.append(Finding(path, i, "authorization header"))
@@ -459,6 +530,7 @@ def report_ignored(all_paths: list[str], written: set[str]) -> None:
 def run(args) -> int:
     backup = Path(args.backup).expanduser().resolve()
     output = Path(args.output).expanduser().resolve()
+    stats_output = Path(args.stats_output).expanduser().resolve()
     if not backup.is_file():
         raise ImportError_(f"Backup not found: {backup}")
 
@@ -469,8 +541,12 @@ def run(args) -> int:
         protected = bool(metadata.get("protected"))
         password = read_key(args) if protected else None
 
+        recorder_dir = None
+        if args.stats:
+            recorder_dir = workdir / "recorder"
+            recorder_dir.mkdir()
         try:
-            files, all_paths = read_config_tree(open_inner(inner_path, protected, password))
+            files, all_paths = read_config_tree(open_inner(inner_path, protected, password), recorder_dir)
         except ImportError_:
             raise
         except Exception as exc:  # wrong key, corrupt archive, unsupported format
@@ -480,6 +556,12 @@ def run(args) -> int:
         out: dict[str, bytes] = {}
         for rel in resolve_includes(files):
             out[rel] = files[rel]
+        if args.esphome:
+            esphome = select_esphome(files)
+            for rel in esphome:
+                out[rel] = files[rel]
+            if not esphome:
+                print(f"warning: --esphome given but no ESPHome YAML found under {ESPHOME_DIR}", file=sys.stderr)
         for rel in select_storage(files):
             out[rel] = normalize_storage(rel[len(".storage/"):], files[rel])
         if f".storage/{CONFIG_ENTRIES}" in files:
@@ -524,9 +606,30 @@ def run(args) -> int:
         if output.exists():
             shutil.rmtree(output)
         shutil.copytree(staging, output)
+        print(f"Wrote {len(out)} files to {output}")
 
-    print(f"Wrote {len(out)} files to {output}")
+        if args.stats:
+            run_runtime_stats(recorder_dir, output, stats_output, metadata)
     return 0
+
+
+def run_runtime_stats(recorder_dir: Path, config: Path, stats_output: Path, metadata: dict) -> None:
+    """Write stats/ from the copied database. Never fails the import."""
+    try:
+        import runtime_stats  # scripts/ is on sys.path when run as a script
+    except Exception as exc:  # e.g. PyYAML missing
+        print(f"warning: runtime statistics skipped: cannot load runtime_stats ({exc}). The config import stands.", file=sys.stderr)
+        return
+
+    def scan(path: str, data: bytes):
+        data, _ = redact_personal(data)
+        data, findings, _ = scan_and_redact(path, data, redact_webhooks=False)
+        return data, findings
+
+    try:
+        runtime_stats.run_stats(recorder_dir / RECORDER_MEMBERS[0], config, stats_output, metadata, scan)
+    except Exception as exc:  # the snapshot is the part that matters
+        print(f"warning: runtime statistics failed ({type(exc).__name__}: {exc}). The config import stands.", file=sys.stderr)
 
 
 def main() -> int:
@@ -534,7 +637,10 @@ def main() -> int:
     parser.add_argument("backup", help="Backup .tar downloaded from Settings -> System -> Backups")
     parser.add_argument("--key-stdin", action="store_true", help="Read the backup encryption key from the first line of stdin")
     parser.add_argument("--redact-webhook-ids", action="store_true", help="Replace webhook IDs with hashed placeholders instead of failing")
+    parser.add_argument("--esphome", action="store_true", help="Also capture ESPHome device configurations from esphome/")
+    parser.add_argument("--stats", action="store_true", help="Also write runtime statistics to stats/ from the recorder database in the backup")
     parser.add_argument("--output", default=str(DEFAULT_OUTPUT), help=argparse.SUPPRESS)  # for tests
+    parser.add_argument("--stats-output", default=str(DEFAULT_STATS_OUTPUT), help=argparse.SUPPRESS)  # for tests
     args = parser.parse_args()
     sys.stdout.reconfigure(line_buffering=True)  # keep stdout/stderr in order
     try:
