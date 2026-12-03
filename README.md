@@ -281,9 +281,10 @@ including the privacy rules, is
   `scripts/runtime_stats.py`), or a sensitive-value scan finding in a report
   skips the statistics with a warning; the import still exits 0 and existing
   `stats/` files are left as they were.
-- Presence: `person`, `device_tracker`, and `zone` entities appear only as
-  one combined line. Automations linked to presence (see the design), the
-  scripts they call, and any automation the rule cannot resolve get no runs,
+- Presence: `person`, `device_tracker`, and `zone` entities, and entities of
+  the `proximity` and `mobile_app` integrations, appear only as one combined
+  line. Automations linked to presence (see the design), the scripts they
+  call, and any automation the rule cannot resolve get no runs,
   dates, state, or row counts; they are listed by name as suppressed.
 - Review `git diff -- stats/` before committing, and commit `stats/` in the
   same commit as the `config/` it was built from. `stats/` changes on every

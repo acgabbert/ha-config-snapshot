@@ -115,9 +115,10 @@ counts, not identifiers. They never contain:
 
 - state values, attributes, event payloads, or context/user IDs;
 - times finer than a day;
-- any row for `person`, `device_tracker`, or `zone` entities, or for
+- any row for `person`, `device_tracker`, or `zone` entities, for entities
+  whose registry `platform` is `proximity` or `mobile_app`, or for
   presence-linked automations and scripts as defined below (their counts and
-  last-run dates would show when people come and go). Excluded domains
+  last-run dates would show when people come and go). These entities
   appear only as one aggregate line in the domain table.
 
 ### Presence-linked automations and scripts
@@ -143,7 +144,9 @@ through scripts calling scripts.
 **Fail closed.** If any trigger, condition, or the automation itself cannot
 be resolved (a template, a blueprint input that names no literal entity, or
 an automation not found in `automations.yaml`), it is treated as
-presence-linked.
+presence-linked. If the scripts a presence-linked automation or script calls
+cannot be read (it is not found, or its blueprint is missing), every script
+is treated as presence-linked.
 
 Presence-linked automations and scripts get no row in any table. The report
 gives their count only, and lists their aliases in a section that says they

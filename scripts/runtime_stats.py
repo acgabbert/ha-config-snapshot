@@ -436,6 +436,16 @@ class Resolver:
             for eid in snapshot.ENTITY_IN_TEXT_RE.findall(value):
                 self.check_entity(eid, verdict)
 
+    def calls_resolvable(self, node, kind: str) -> bool:
+        """Whether the scripts an item calls can be read from the snapshot."""
+        if node is None:
+            return False
+        use = snapshot.node_get(node, "use_blueprint")
+        if use is None:
+            return True
+        path = snapshot.scalar_value(snapshot.node_get(use, "path"))
+        return bool(path) and self.snap.blueprint(kind, path) is not None
+
     def item_parts(self, node, kind: str, verdict: Verdict):
         """(trigger/condition scalars, action scalars) for an automation or script."""
         use = snapshot.node_get(node, "use_blueprint")
@@ -498,10 +508,15 @@ def classify(snap: Snapshot) -> Presence:
     automations: dict[str, Verdict] = {}
     scripts: dict[str, Verdict] = {}
     calls: dict[str, set[str]] = {}
+    # Items whose calls cannot be read (no config, or a missing blueprint).
+    # Once one of them is linked, any script may be its callee.
+    unknown_calls: set[str] = set()
 
     for eid in snap.registry_ids("automation"):
         verdict = Verdict()
         node = snap.config_node(eid)
+        if not resolver.calls_resolvable(node, "automation"):
+            unknown_calls.add(eid)
         if node is None:
             verdict.flag("not found in automations.yaml")
             calls[eid] = set()
@@ -514,6 +529,8 @@ def classify(snap: Snapshot) -> Presence:
     for eid in snap.registry_ids("script"):
         verdict = Verdict()
         node = snap.config_node(eid)
+        if not resolver.calls_resolvable(node, "script"):
+            unknown_calls.add(eid)
         if node is None:
             calls[eid] = set()
         else:
@@ -529,11 +546,19 @@ def classify(snap: Snapshot) -> Presence:
     seen = set(queue)
     while queue:
         caller = queue.pop()
-        for callee in calls.get(caller, ()):
+        kind = caller.split(".", 1)[0]
+        if caller in unknown_calls:
+            # Fail closed: its callees cannot be read, so every script is
+            # treated as called by it.
+            callees = [(eid, f"may be called by unresolved presence-linked {kind}") for eid in scripts]
+        else:
+            callees = []
+        callees += [(eid, f"called by presence-linked {kind}") for eid in calls.get(caller, ())]
+        for callee, reason in callees:
             target = automations.get(callee) or scripts.get(callee)
             if target is None:
                 continue
-            target.flag(f"called by presence-linked {caller.split('.', 1)[0]}")
+            target.flag(reason)
             if callee not in seen:
                 seen.add(callee)
                 queue.append(callee)
@@ -721,13 +746,26 @@ def activity_report(snap, presence, auto_runs: Runs, script_runs: Runs, states: 
     return "\n".join(lines) + "\n"
 
 
+def is_presence_entity(snap, entity_id: str) -> bool:
+    """An entity reported only in the combined presence line."""
+    if entity_id.split(".", 1)[0] in EXCLUDED_DOMAINS:
+        return True
+    return (snap.entities.get(entity_id) or {}).get("platform") in PRESENCE_PLATFORMS
+
+
+PRESENCE_LINE_LABEL = (
+    f"{', '.join(sorted(EXCLUDED_DOMAINS))}; {' and '.join(sorted(PRESENCE_PLATFORMS))} entities"
+    " (combined; not reported per entity)"
+)
+
+
 def volume_report(snap, presence, volumes: list[EntityVolume], lts: set[str], win: Window, head: list[str]) -> str:
     total = sum(v.rows for v in volumes)
     by_domain_rows: Counter[str] = Counter()
     by_domain_entities: Counter[str] = Counter()
     excluded_rows = excluded_entities = 0
     for v in volumes:
-        if v.domain in EXCLUDED_DOMAINS:
+        if is_presence_entity(snap, v.entity_id):
             excluded_rows += v.rows
             excluded_entities += 1
         else:
@@ -749,7 +787,7 @@ def volume_report(snap, presence, volumes: list[EntityVolume], lts: set[str], wi
         lines.append(f"| {domain} | {by_domain_entities[domain]:,} | {n:,} | {pct(n, total)} | {n / win.days:,.0f} |")
     if excluded_entities:
         lines.append(
-            f"| {', '.join(sorted(EXCLUDED_DOMAINS))} (combined; not reported per entity) | {excluded_entities:,} "
+            f"| {PRESENCE_LINE_LABEL} | {excluded_entities:,} "
             f"| {excluded_rows:,} | {pct(excluded_rows, total)} | {excluded_rows / win.days:,.0f} |"
         )
 
@@ -765,7 +803,7 @@ def volume_report(snap, presence, volumes: list[EntityVolume], lts: set[str], wi
     top = [
         v for v in ranked
         if v.rows
-        and v.domain not in EXCLUDED_DOMAINS
+        and not is_presence_entity(snap, v.entity_id)
         and not (v.domain in ("automation", "script") and presence.linked(v.entity_id))
     ][:TOP_ENTITIES]
     lines += [

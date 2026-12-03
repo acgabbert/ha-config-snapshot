@@ -287,7 +287,7 @@ def config_files() -> dict[str, bytes]:
         ("busy", "a1"), ("idle", "a2"), ("off_one", "a3"), ("no_state", "a4"),
         ("presence_person", "a5"), ("presence_nested_zone", "a6"), ("presence_new_zone", "a7"),
         ("presence_proximity", "a8"), ("templated", "a9"), ("presence_device", "a10"),
-        ("blueprint_plain", "a11"), ("blueprint_presence", "a12"), ("missing_config", "a99"),
+        ("blueprint_plain", "a11"), ("blueprint_presence", "a12"),
     )]
     entities += [registry_entry(f"script.{name}", name, "script") for name in ("normal", "notify_me", "chain")]
     entities += [
@@ -369,11 +369,76 @@ class PresenceRule(Base):
                 "automation.templated",  # fail closed
                 "automation.presence_device",  # device_tracker device trigger
                 "automation.blueprint_presence",  # person entity through !input
-                "automation.missing_config",  # not in automations.yaml
                 "script.notify_me",  # called by a linked automation
                 "script.chain",  # called by a linked script
             },
         )
+
+
+class UnreadableCallees(Base):
+    """A linked item whose calls cannot be read suppresses every script."""
+
+    ALL_SCRIPTS = {"script.normal", "script.notify_me", "script.chain"}
+
+    def add(self, entities: list[dict], automations: str = "", scripts: str = "") -> None:
+        path = self.config / ".storage" / "core.entity_registry"
+        registry = json.loads(path.read_text())
+        registry["data"]["entities"] += entities
+        path.write_text(json.dumps(registry))
+        if automations:
+            with (self.config / "automations.yaml").open("a") as f:
+                f.write(textwrap.dedent(automations))
+        if scripts:
+            with (self.config / "scripts.yaml").open("a") as f:
+                f.write(textwrap.dedent(scripts))
+
+    def linked(self) -> set[str]:
+        presence = rs.classify(rs.Snapshot.load(self.config))
+        return {eid for eid, v in {**presence.automations, **presence.scripts}.items() if v.linked}
+
+    def test_automation_not_in_config(self):
+        self.add([registry_entry("automation.missing_config", "a99", "automation")])
+        linked = self.linked()
+        self.assertIn("automation.missing_config", linked)
+        self.assertLessEqual(self.ALL_SCRIPTS, linked)
+
+    def test_automation_blueprint_missing(self):
+        self.add(
+            [registry_entry("automation.blueprint_gone", "a13", "automation")],
+            automations="""
+            - id: a13
+              alias: Blueprint gone
+              use_blueprint:
+                path: local/gone.yaml
+                input:
+                  motion: binary_sensor.motion
+            """,
+        )
+        linked = self.linked()
+        self.assertIn("automation.blueprint_gone", linked)
+        self.assertLessEqual(self.ALL_SCRIPTS, linked)
+
+    def test_linked_script_blueprint_missing(self):
+        # script.notify_me is called by a presence automation; a script it
+        # calls whose blueprint is missing may call any script.
+        self.add(
+            [registry_entry("script.bp_gone", "bp_gone", "script")],
+            scripts="""
+            bp_gone:
+              alias: Blueprint gone
+              use_blueprint:
+                path: local/gone.yaml
+            """,
+        )
+        path = self.config / "scripts.yaml"
+        path.write_text(path.read_text().replace("entity_id: script.chain", "entity_id: [script.chain, script.bp_gone]"))
+        self.assertLessEqual(self.ALL_SCRIPTS | {"script.bp_gone"}, self.linked())
+
+    def test_unlinked_unreadable_script_harmless(self):
+        self.add([registry_entry("script.not_in_config", "not_in_config", "script")])
+        linked = self.linked()
+        self.assertNotIn("script.normal", linked)
+        self.assertNotIn("script.not_in_config", linked)
 
 
 class ActivityReport(Base):
@@ -430,8 +495,18 @@ class VolumeReport(Base):
     def test_excluded_domains_only_aggregate(self):
         for eid in ("device_tracker.phone", "person.someone"):
             self.assertNotIn(eid, self.text)
-        self.assertIn("| device_tracker, person, zone (combined; not reported per entity) | 2 | 15 |", self.text)
+        self.assertIn(
+            "| device_tracker, person, zone; mobile_app and proximity entities"
+            " (combined; not reported per entity) | 3 | 16 |",
+            self.text,
+        )
         self.assertNotIn("| device_tracker |", self.text)
+
+    def test_presence_platform_entities_only_aggregate(self):
+        # A proximity sensor is presence by another name: no row of its own,
+        # and not counted in its domain's line.
+        self.assertNotIn("sensor.home_nearest_distance", self.text)
+        self.assertIn("| sensor | 3 | 101 |", self.text)  # chatty, temp_lts, no_rows
 
     def test_top_entities(self):
         self.assertIn("| `sensor.chatty` | mqtt | 100 | 10 |", self.text)
