@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import argparse
 import sys
-from collections import Counter, defaultdict
+from collections import Counter
 from pathlib import Path
 
 import yaml
@@ -138,17 +138,7 @@ def stale_registry_entries(entities, helpers):
 
 def usage(entities) -> dict[str, set[str]]:
     """{entity_id: owners that reference it or call it as an action}."""
-    used: dict[str, set[str]] = defaultdict(set)
-    for r in snapshot.iter_references():
-        if r.kind == "entity":
-            used[r.target].add(r.owner)
-    for c in snapshot.iter_action_calls():
-        if c.domain == "script":
-            used[c.target].add(c.owner)
-    # A script calling itself is not a use.
-    for target in list(used):
-        used[target].discard(target)
-    return used
+    return snapshot.usage()
 
 
 def name_of(e: dict) -> str:

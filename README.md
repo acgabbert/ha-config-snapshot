@@ -42,7 +42,12 @@ The idea:
 | `scripts/import-backup.py` | Reads a backup archive, extracts the allowlist, normalizes, scans, writes `config/` |
 | `scripts/snapshot.py` | Shared read-only parsing of `config/` for the audit scripts |
 | `scripts/audit-*.py` | Audits that read only `config/` and write `reports/` |
+| `scripts/runtime_stats.py` | Runtime statistics from the recorder database; run by `import-backup.py --stats` |
 | `reports/` | Generated audit reports. Regenerate after each import; do not edit by hand |
+| `stats/` | Generated runtime statistics (aggregates only). Written by `--stats`; do not edit by hand |
+| `tests/` | Synthetic tests for the importer, the runtime statistics, and the audits; see [Tests](#tests) |
+| `docs/` | Design notes, such as the runtime statistics design |
+| `.github/workflows/` | `gitleaks` over full history, and the unit tests |
 | `AGENTS.md` | Rules for agents working in this repository (`CLAUDE.md` imports it) |
 | `INSTANCE.md` | Notes about your installation. Yours to edit; the template never changes it |
 
@@ -70,10 +75,21 @@ importer's output so new files can be reviewed and added deliberately.
 - `.storage/core.config_entries` as a summary only
   (`core.config_entries.summary.json`: entry ID, domain, title, source,
   disabled state). The full file holds credentials and OAuth tokens.
+- With `--esphome` only: ESPHome device configurations, `esphome/*.yaml` and
+  YAML in its subdirectories (shared packages), as they are. Skipped:
+  `esphome/secrets.yaml`, the `esphome/.esphome/` build directory (compiled
+  firmware and device state), other hidden directories, and `esphome/archive/`
+  (configs of devices deleted in the ESPHome dashboard). See
+  [ESPHome](#esphome).
 
 Never captured: `secrets.yaml`, `.storage/auth*`, `.storage/onboarding`,
 `.storage/core.config`, the recorder database, logs, `.cloud/`, `tts/`, `www/`,
 `deps/`, and add-on configuration.
+
+The recorder database (`home-assistant_v2.db`) itself is never copied into
+the repository. Runtime statistics read it from the importer's temporary
+directory and commit only aggregates (per-entity and per-automation counts)
+under `stats/`; see [Runtime statistics](#runtime-statistics).
 
 To capture more, add the path to `import-allowlist.toml` **and** a matching
 re-include line to `.gitignore`. Open the file in a real backup first and
@@ -136,6 +152,13 @@ Captured files are scanned for:
 - Numeric `latitude` / `longitude` values.
 - Literal lock and alarm codes (`code`, `pin`, `passcode`, `arm_code`, and
   similar keys) that are not `!secret` or templates.
+- In `esphome/` only: any key whose name ends in `password`, `key`, `secret`,
+  `token`, or `psk` (the API encryption `key:`, `ota_password` and
+  `wifi_password` substitutions, and so on) with a literal value. A value that
+  is wholly one substitution reference, such as `${wifi_password}`, is
+  accepted; the substitution's definition is scanned in its place. A `pin:`
+  value that names a GPIO (`GPIO12`, `D5`, `A0`, or a one- or two-digit
+  number) is accepted too; any other literal `pin:` is still a finding.
 
 Findings print as `file:line: kind`, without the value. The import fails if
 any finding is unresolved.
@@ -175,13 +198,29 @@ Run them after each import and commit the reports with the snapshot, so a
 report's diff shows what the import fixed or broke.
 
 ```sh
+.venv/bin/python scripts/audit-inventory.py
 .venv/bin/python scripts/audit-dead-references.py
 .venv/bin/python scripts/audit-orphans.py
+.venv/bin/python scripts/audit-duplicates.py
+.venv/bin/python scripts/audit-literal-ips.py
 ```
 
+- **Inventory** (`reports/inventory.md`): what the snapshot contains, with
+  no findings. Integrations (config entries) with their device and entity
+  counts, areas, devices by area with entity counts, entities by domain,
+  helpers (UI helpers and derived entities such as template, min/max, and
+  utility meter) with how many things use each, dashboards, and every
+  automation, script, and scene with its triggers, the actions it calls,
+  and the entities and devices it references.
 - **Dead references** (`reports/dead-references.md`): entity, device, and
   area references in automations, scripts, scenes, templates, and dashboards
-  that are missing from the registries or disabled there, and actions
+  that are missing from the registries or disabled there. A string in a
+  template that names an entity action, such as `'cover.open_cover'` picked
+  in `variables:` for a templated `action:`, is read as an action, not an
+  entity, unless the registry has an entity by that ID. Device triggers,
+  conditions, and actions name their entity by registry ID (32 hex
+  characters) rather than entity ID; these are resolved through the entity
+  registry, and an ID that matches no entry is its own finding. Also actions
   (`action:` / `service:` / `perform_action:`) that nothing provides: phone
   notify actions with no matching `mobile_app` device, scripts and
   `rest_command`s that do not exist, and domains with no loaded integration.
@@ -193,6 +232,116 @@ report's diff shows what the import fixed or broke.
   uses, disabled integrations, user-disabled entities and devices, and
   empty devices and areas. Cleanup candidates, not faults. `--check` exits 1
   if stale registry entries are found.
+- **Duplicates and overlaps** (`reports/duplicates.md`): automations,
+  scripts, and YAML-defined entities whose definitions are identical apart
+  from labels (alias, name, ID, description, icon); old and new syntax
+  (`service:`/`action:`, `platform:`/`trigger:`, singular/plural keys),
+  empty `data: {}`, registry IDs, and reflowed templates compare equal.
+  Then the overlaps: trigger sources (entity, device event, time, event)
+  that more than one automation fires on, entities, devices, and areas that
+  more than one automation or script acts on, and identical steps with
+  `data:` repeated across them. Disabled triggers and steps are skipped.
+  Blueprint uses and derived helpers set up in the UI (min/max, utility
+  meter, UI templates) are listed but not compared: their definitions are
+  in the blueprint or in `core.config_entries`, which is captured only as a
+  summary. `--check` exits 1 if identical items are found.
+- **Literal IPs** (`reports/literal-ips.md`): hard-coded IPv4 addresses,
+  useful before a re-addressing or VLAN change. Scans the top-level YAML
+  files, dashboards, device configuration URLs, integration titles, and
+  ESPHome node configs (static IPs, gateways, `use_address`). One row per
+  address with the HA device it belongs to, then a table per source.
+  Integration host settings are not captured, so an integration set up by IP
+  shows only if its title names the address. `--reservations PATH` takes a
+  YAML file of DHCP reservations kept elsewhere (format in the script's
+  docstring) and adds a *Reservation* column (hostname, flagged when the
+  reserved MAC differs from the HA device's). It is the only audit input
+  outside `config/`; without it the report says the check was not run.
+
+## Runtime statistics
+
+Optional. Stage A writes two reports from the recorder database in the
+backup: `stats/automation-activity.md` (runs per automation and script,
+runs/day, last run date, on/off, the ones that did not run) and
+`stats/recorder-volume.md` (state rows by domain, concentration, top 50
+entities with attribute-only rows and long-term statistics). The design,
+including the privacy rules, is
+[docs/runtime-stats-stage-a.md](docs/runtime-stats-stage-a.md).
+
+```sh
+.venv/bin/python scripts/import-backup.py --stats ~/Downloads/<backup>.tar
+```
+
+- Off by default: without `--stats` the importer does not extract the
+  database. With it, the database (often several GB) is copied into the
+  importer's temporary directory, so that directory's file system needs the
+  space. Set `TMPDIR` to a disk-backed directory outside the checkout if
+  `/tmp` is a small tmpfs.
+- Stats run only after the config import succeeded. No database, an
+  unsupported recorder schema (see `SUPPORTED_SCHEMA_VERSIONS` in
+  `scripts/runtime_stats.py`), or a sensitive-value scan finding in a report
+  skips the statistics with a warning; the import still exits 0 and existing
+  `stats/` files are left as they were.
+- Presence: `person`, `device_tracker`, and `zone` entities, and entities of
+  the `proximity` and `mobile_app` integrations, appear only as one combined
+  line. Automations linked to presence (see the design), the scripts they
+  call, and any automation the rule cannot resolve get no runs,
+  dates, state, or row counts; they are listed by name as suppressed.
+- Review `git diff -- stats/` before committing, and commit `stats/` in the
+  same commit as the `config/` it was built from. `stats/` changes on every
+  import.
+- A new recorder schema version needs a deliberate check: compare every table
+  and column the queries use against the new schema before adding the version
+  to `SUPPORTED_SCHEMA_VERSIONS`.
+
+## ESPHome
+
+ESPHome device configurations are captured only when asked for:
+
+```sh
+.venv/bin/python scripts/import-backup.py --esphome ~/Downloads/<backup>.tar
+```
+
+- Opt-in because ESPHome YAML often holds Wi-Fi passwords, OTA passwords, and
+  API encryption keys inline. With hardcoded values the scan fails the import
+  and lists each `file:line`; move the values to `esphome/secrets.yaml` in the
+  ESPHome dashboard and take a new backup.
+- `config/` is replaced wholesale, so once ESPHome is captured, pass
+  `--esphome` on every import, or the next import deletes `config/esphome/`.
+- The files are kept as they are, for review and for comparing devices that
+  should share a configuration. Only the literal-IP audit reads them.
+- The backup includes them only if the ESPHome add-on keeps its configs in
+  `/config/esphome` (its default). The importer warns if `--esphome` finds
+  none.
+
+## Tests
+
+Synthetic only: config files, recorder databases, and unprotected backup
+archives are built in temporary directories. No test reads `config/`,
+`stats/`, or a real backup.
+
+```sh
+.venv/bin/python -m unittest discover -s tests
+```
+
+- `tests/test_import_backup.py`: the importer. Each sensitive-value scan kind
+  and the values it must let through, webhook-ID redaction, email and serial
+  redaction, the allowlist and never-captured paths, `!include` resolution
+  and escapes, normalization, and `run()` end to end: only allowlisted files
+  written, a re-import with only volatile changes is byte-identical, and a
+  scan finding, an `!include` escape, or an unrecognized layout leaves
+  `config/` as it was.
+- `tests/test_runtime_stats.py`: the runtime statistics and
+  `import-backup.py --stats`.
+- `tests/test_audits.py`: `snapshot.py` and the five audits, against a small
+  synthetic snapshot with registries, helpers, and dashboards.
+  `snapshot.REPO`, `CONFIG`, and `STORAGE` are patched to the temporary
+  directory, so the tests never read `config/` or write `reports/`.
+
+The `tests` workflow (`.github/workflows/tests.yml`) runs them on every pull
+request and push to `main`, in a `python:3.13-slim` container on the same
+runner as `gitleaks`. Credential-shaped fixtures are built by string
+concatenation so `gitleaks` does not match them in the test source; keep new
+ones that way rather than allowlisting the tests directory.
 
 ## Working with an agent
 
@@ -230,10 +379,10 @@ git merge --allow-unrelated-histories template/main
 ```
 
 The first merge joins the two histories. Resolve conflicts by taking the
-template's version of template files (`scripts/`, `AGENTS.md`, `README.md`,
-`.github/`, `.gitleaks.toml`) and keeping yours for `INSTANCE.md`,
-`import-allowlist.toml`, `.gitignore` re-includes you added, `config/`, and
-`reports/`.
+template's version of template files (`scripts/`, `tests/`, `docs/`,
+`AGENTS.md`, `README.md`, `.github/`, `.gitleaks.toml`) and keeping yours for
+`INSTANCE.md`, `import-allowlist.toml`, `.gitignore` re-includes you added,
+`config/`, `reports/`, and `stats/`.
 
 After that, each update is an ordinary merge:
 
@@ -243,7 +392,7 @@ git merge template/main
 ```
 
 Then re-run the importer and audits, since script changes can change the
-output. Commit the regenerated `config/` and `reports/` separately from the
+output. Commit the regenerated `config/`, `reports/`, and `stats/` separately from the
 merge so the diff shows what the new scripts changed.
 
 Keep customizations out of template files where you can (`INSTANCE.md` and

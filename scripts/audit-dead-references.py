@@ -168,6 +168,7 @@ def main() -> int:
     via_yaml = [
         r for r in entity_refs if r.target not in entities and r.target in yaml_defined
     ]
+    missing_registry_ids = [r for r in refs if r.kind == "entity_registry_id"]
     missing_devices = [
         r for r in refs if r.kind == "device" and r.target not in devices
     ]
@@ -194,8 +195,10 @@ def main() -> int:
         "Scanned: `configuration.yaml` and its YAML includes, `automations.yaml`",
         "(including blueprint inputs), `scripts.yaml`, `scenes.yaml`, and every",
         "Lovelace dashboard. Entity IDs are found in reference keys and inside",
-        "templates; actions are the literal `domain.name` values of `action:`,",
-        "`service:`, and `perform_action:` keys. Not scanned: blueprint",
+        "templates; entity registry IDs, which device triggers, conditions, and",
+        "actions use, are resolved through the registry. Actions are the literal",
+        "`domain.name` values of `action:`, `service:`, and `perform_action:`",
+        "keys. Not scanned: blueprint",
         "definitions, `python_scripts/` (not captured), and entity IDs built",
         "at runtime in templates",
         "(`'sensor.' ~ name`) or templated actions.",
@@ -206,6 +209,7 @@ def main() -> int:
     summary = [
         ("Entities missing from the registry", missing),
         ("Entities disabled in the registry", disabled),
+        ("Entity registry IDs missing from the registry", missing_registry_ids),
         ("Devices missing from the registry", missing_devices),
         ("Devices disabled in the registry", disabled_devices),
         ("Areas missing from the registry", missing_areas),
@@ -246,6 +250,24 @@ def main() -> int:
         [
             [f"`{t}`", entities[t]["disabled_by"], locations(rs)]
             for t, rs in grouped(disabled, lambda r: r.target).items()
+        ],
+    )
+
+    lines += [
+        "## Entity registry IDs missing from the registry",
+        "",
+        "Device triggers, conditions, and actions name their entity by registry",
+        "ID rather than entity ID. These IDs match no registry entry: the entity",
+        "was removed or replaced (an integration update or a re-pair) while the",
+        "device stayed. The step never fires or fails when it runs. Re-pick the",
+        "entity in the automation editor.",
+        "",
+    ]
+    lines += table(
+        ["Registry ID", "Referenced at"],
+        [
+            [f"`{t}`", locations(rs)]
+            for t, rs in grouped(missing_registry_ids, lambda r: r.target).items()
         ],
     )
 
@@ -328,7 +350,7 @@ def main() -> int:
     print(f"wrote {REPORT.relative_to(snapshot.REPO)}")
 
     problems = (
-        missing or disabled or missing_devices or disabled_devices or missing_areas
+        missing or disabled or missing_registry_ids or missing_devices or disabled_devices or missing_areas
         or dead_actions
     )
     return 1 if args.check and problems else 0
