@@ -44,6 +44,6 @@ Read `INSTANCE.md` for facts about this particular installation.
   to fix the source in Home Assistant.
 - When citing a finding, give the file and line, not the secret value.
 - **Template files vs. instance files.** `scripts/`, `AGENTS.md`, `README.md`,
-  `.gitleaks.toml`, and `.github/` come from the upstream template and are
-  updated by merging it (README, "Updating from the template"). Put
-  installation-specific notes in `INSTANCE.md`, not in those files.
+  `.gitleaks.toml`, `.github/`, `.agents/skills/`, and `.claude/skills/` come
+  from the upstream template and are updated by merging it (README, "Updating
+  from the template"). Put installation-specific notes in `INSTANCE.md`, not in those files.
