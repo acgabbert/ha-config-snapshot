@@ -171,9 +171,10 @@ ESPHOME_SECRET_KEY_RE = re.compile(
     re.IGNORECASE,
 )
 ESPHOME_SUBSTITUTION_RE = re.compile(r"""^\s*(?P<q>["']?)\$\{\w+\}(?P=q)\s*(#.*)?$""")
-# ESPHome `pin:` names a GPIO, not a code: GPIO12, D5, A0, or a pin number.
-# Only these shapes are accepted, so anything else under `pin:` still fails.
-ESPHOME_PIN_RE = re.compile(r"""^\s*(?P<q>["']?)(?:GPIO\d{1,2}|[DA]\d{1,2}|\d{1,2})(?P=q)\s*(#.*)?$""", re.IGNORECASE)
+# ESPHome `pin:` names a GPIO, not a code: GPIO12, D5, A0, P15 (BK72xx), or a
+# pin number. Only these shapes are accepted, so anything else under `pin:`
+# still fails.
+ESPHOME_PIN_RE = re.compile(r"""^\s*(?P<q>["']?)(?:GPIO\d{1,2}|P\d{1,2}|[DA]\d{1,2}|\d{1,2})(?P=q)\s*(#.*)?$""", re.IGNORECASE)
 
 # Personal identifiers with no audit value, always redacted. Emails get a
 # stable hashed placeholder so the same address still matches across files.
