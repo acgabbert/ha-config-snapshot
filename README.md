@@ -49,6 +49,7 @@ The idea:
 | `docs/` | Design notes, such as the runtime statistics design |
 | `.github/workflows/` | `gitleaks` over full history, and the unit tests |
 | `AGENTS.md` | Rules for agents working in this repository (`CLAUDE.md` imports it) |
+| `.agents/skills/` | Agent skills, such as `review-import` for reviewing a fresh import. Read by Codex and OpenCode; `.claude/skills/` symlinks them for Claude Code |
 | `INSTANCE.md` | Notes about your installation. Yours to edit; the template never changes it |
 
 The snapshot lives in `config/` rather than at the repository root so the
@@ -128,7 +129,9 @@ when a backup encryption key is set.
 
 3. Run the audits (see [Audits](#audits)).
 4. Review `git status` and `git diff`, then commit. Put the backup date and HA
-   version (printed by the importer) in the commit message.
+   version (printed by the importer) in the commit message. The
+   `review-import` agent skill does this review, step 3, and a summary of
+   what changed in one request.
 
 The importer builds the new tree in a temporary directory and replaces
 `config/` only if the archive layout is recognized and the sensitive-value scan
@@ -380,9 +383,10 @@ git merge --allow-unrelated-histories template/main
 
 The first merge joins the two histories. Resolve conflicts by taking the
 template's version of template files (`scripts/`, `tests/`, `docs/`,
-`AGENTS.md`, `README.md`, `.github/`, `.gitleaks.toml`) and keeping yours for
-`INSTANCE.md`, `import-allowlist.toml`, `.gitignore` re-includes you added,
-`config/`, `reports/`, and `stats/`.
+`AGENTS.md`, `README.md`, `.github/`, `.gitleaks.toml`, `.agents/skills/`,
+`.claude/skills/`) and keeping yours for `INSTANCE.md`,
+`import-allowlist.toml`, `.gitignore` re-includes you added, `config/`,
+`reports/`, and `stats/`.
 
 After that, each update is an ordinary merge:
 
