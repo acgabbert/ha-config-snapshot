@@ -271,6 +271,8 @@ class ESPHomeScan(unittest.TestCase):
         "  pin: 1234": "literal pin",
         "  pin: GPIO12x": "literal pin",
         "  pin: notreal": "literal pin",
+        "  pin: P1234": "literal pin",
+        "  pin: P15x": "literal pin",
     }
     SAFE = (
         "    key: !secret api_key",
@@ -285,6 +287,8 @@ class ESPHomeScan(unittest.TestCase):
         '    pin: "GPIO0"',
         "    pin: D5",
         "    pin: A0",
+        "    pin: P15",
+        '    pin: "P26"',
         "    pin: 13",
         "    pin: ${relay_pin}",
         "  pin:",
@@ -306,6 +310,7 @@ class ESPHomeScan(unittest.TestCase):
         self.assertEqual(scan("password: ${x}\n")[1], ["literal password"])
         self.assertEqual(scan("pin: GPIO12\n")[1], ["literal pin"])
         self.assertEqual(scan("pin: 12\n")[1], ["literal pin"])
+        self.assertEqual(scan("pin: P15\n")[1], ["literal pin"])
 
 
 class ESPHomeSelection(unittest.TestCase):
