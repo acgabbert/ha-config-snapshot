@@ -574,6 +574,7 @@ class DeadReferencesTest(FixtureCase):
             "Entity registry IDs missing from the registry": [0, 0],
             "Devices missing from the registry": [1, 1],
             "Devices disabled in the registry": [0, 0],
+            "Entities whose device is missing from the registry": [0, 0],
             "Areas missing from the registry": [1, 1],
             "Actions with no provider": [5, 5],
             "Actions not verifiable from the snapshot (informational)": [1, 1],
@@ -670,6 +671,8 @@ class OrphansTest(FixtureCase):
             "Entities disabled by user": [1],
             "Devices disabled by user": [1],
             "Devices with no entities (informational)": [3],
+            "Child devices with no entities": [0],
+            "Child devices whose parent is missing": [0],
             "Areas with no devices or entities": [1],
             "Floors with no areas": [1],
             "Registry entries not verifiable from the snapshot (informational)": [2],
@@ -783,6 +786,7 @@ class InventoryTest(FixtureCase):
             "Floors": [2],
             "Areas": [2],
             "Devices": [4],
+            "Child devices (counted with their parent)": [0],
             "Entities": [22],
             "Helpers": [6],
             "Dashboards": [2],
@@ -1200,6 +1204,201 @@ class DuplicatesTest(FixtureCase):
         code, report = self.run_main(duplicates, "--check")
         self.assertEqual(code, 0)
         self.assertIn("## Identical automations\n\nSame", report)
+
+
+
+# --- Child devices (core.device_registry `child_devices`, HA 2026.12) --------
+
+SWITCH_DEVICE = "ac" * 16  # a made-up network switch, the parent
+PORT_1 = "a1" * 16
+PORT_2 = "a2" * 16
+EMPTY_PORT = "a3" * 16  # child with no entities
+STRAY_PORT = "a4" * 16  # child whose parent is not in the registry
+GONE_PARENT = "af" * 16
+DANGLING_DEVICE = "ad" * 16  # neither a device nor a child device
+
+
+def child(device_id, name, parent, **extra):
+    c = {
+        "id": device_id,
+        "name": name,
+        "name_by_user": None,
+        "area_id": None,
+        "disabled_by": None,
+        "labels": [],
+        "config_entry_id": "e_net",
+        "config_subentry_id": None,
+        "created_at": "2026-12-01T00:00:00+00:00",
+        "parent_device_id": parent,
+    }
+    c.update(extra)
+    return c
+
+
+CHILD_DEVICES = [
+    child(PORT_1, "Port 1", SWITCH_DEVICE, area_id="garage"),
+    child(PORT_2, "Port 2", SWITCH_DEVICE),
+    child(EMPTY_PORT, "Port 3", SWITCH_DEVICE, disabled_by="user"),
+    child(STRAY_PORT, "Port 9", GONE_PARENT),
+]
+
+CHILD_ENTITIES = [
+    entity("sensor.test_switch_uptime", "netgear_x", "n1", "e_net", device_id=SWITCH_DEVICE),
+    entity("switch.test_switch_port_1_poe", "netgear_x", "n2", "e_net", device_id=PORT_1),
+    entity("sensor.test_switch_port_1_rx", "netgear_x", "n3", "e_net", device_id=PORT_1,
+           disabled_by="integration"),
+    entity("switch.test_switch_port_2_poe", "netgear_x", "n4", "e_net", device_id=PORT_2),
+    entity("switch.stray_port_poe", "netgear_x", "n5", "e_net", device_id=STRAY_PORT),
+    entity("sensor.dangling", "netgear_x", "n6", "e_net", device_id=DANGLING_DEVICE),
+]
+
+
+class ChildDevicesTest(FixtureCase):
+    """A parent switch with child port devices, as UniFi registers them."""
+
+    def setUp(self):
+        super().setUp()
+        devices = DEVICES + [
+            device(SWITCH_DEVICE, "Test switch", "e_net", manufacturer="Example Networks",
+                   model="XS-8", area_id="kitchen"),
+        ]
+        self.write_storage("core.device_registry",
+                           {"devices": devices, "child_devices": CHILD_DEVICES})
+        self.write_storage("core.entity_registry", {"entities": ENTITIES + CHILD_ENTITIES})
+        entries = CONFIG_ENTRIES + [
+            {"entry_id": "e_net", "domain": "netgear_x", "title": "Test network",
+             "source": "user", "disabled_by": None},
+        ]
+        (self.storage / "core.config_entries.summary.json").write_text(
+            json.dumps({"entries": entries}, indent=2), encoding="utf-8")
+        extra = textwrap.dedent(f"""\
+            - id: "1003"
+              alias: Port power
+              triggers:
+                - trigger: device
+                  device_id: {PORT_1}
+                  domain: netgear_x
+                  type: link_down
+              actions:
+                - action: switch.turn_off
+                  target:
+                    device_id: {PORT_2}
+            """)
+        (self.config / "automations.yaml").write_text(AUTOMATIONS_YAML + extra, encoding="utf-8")
+
+    # snapshot.py -------------------------------------------------------------
+
+    def test_registry_api(self):
+        self.assertNotIn(PORT_1, snapshot.device_registry())
+        children = snapshot.child_device_registry()
+        self.assertEqual(set(children), {PORT_1, PORT_2, EMPTY_PORT, STRAY_PORT})
+        port = children[PORT_1]
+        # Own name and area; manufacturer, model, and entry from the parent.
+        self.assertEqual((port["name"], port["area_id"]), ("Port 1", "garage"))
+        self.assertEqual((port["manufacturer"], port["model"]), ("Example Networks", "XS-8"))
+        self.assertEqual(port["config_entry_id"], "e_net")
+        self.assertFalse(port["parent_missing"])
+        self.assertTrue(children[STRAY_PORT]["parent_missing"])
+        self.assertIsNone(children[STRAY_PORT]["manufacturer"])
+        devices = snapshot.all_devices()
+        self.assertEqual(snapshot.rollup_device_id(devices, PORT_1), SWITCH_DEVICE)
+        self.assertEqual(snapshot.rollup_device_id(devices, SWITCH_DEVICE), SWITCH_DEVICE)
+        self.assertEqual(snapshot.rollup_device_id(devices, DANGLING_DEVICE), DANGLING_DEVICE)
+
+    def test_names_qualify_children(self):
+        names = snapshot.Names(snapshot.entity_registry(), snapshot.all_devices(), {}, {})
+        self.assertEqual(names.device(PORT_1), "Port 1 (Test switch)")
+        self.assertEqual(names.device(STRAY_PORT), "Port 9")
+        self.assertEqual(names.device(SWITCH_DEVICE), "Test switch")
+
+    def test_registry_without_child_devices_key(self):
+        self.write_storage("core.device_registry", {"devices": DEVICES})
+        self.assertEqual(snapshot.child_device_registry(), {})
+        self.assertEqual(snapshot.all_devices(), snapshot.device_registry())
+
+    # Audits ------------------------------------------------------------------
+
+    def test_inventory_rolls_up(self):
+        _, report = self.run_main(inventory)
+        counts = summary_counts(report)
+        self.assertEqual(counts["Devices"], [5])
+        self.assertEqual(counts["Child devices (counted with their parent)"], [4])
+        devices = section(report, "Devices by area")
+        # Its own entity plus three on ports 1 and 2.
+        self.assertIn("| Test switch | netgear_x | Example Networks | XS-8 | 4 (1 disabled) "
+                      "| 3 child devices |", devices)
+        self.assertNotIn("| Port ", devices)
+        # Port 1 is in the garage: its entities count there, not under the switch.
+        self.assertIn("| Ground | Garage | 0 | 2 |", section(report, "Areas"))
+        self.assertIn("device 'Port 1 (Test switch)'", section(report, "Automations"))
+
+    def test_no_false_dead_references(self):
+        code, report = self.run_main(dead, "--check")
+        self.assertEqual(code, 1)  # the base fixture has findings of its own
+        counts = summary_counts(report)
+        self.assertEqual(counts["Devices missing from the registry"], [1, 1])  # MISSING_DEVICE only
+        self.assertEqual(counts["Entities whose device is missing from the registry"], [1, 1])
+        missing = section(report, "Entities whose device is missing from the registry")
+        self.assertIn(f"`{DANGLING_DEVICE}`", missing)
+        self.assertIn("`sensor.dangling`", missing)
+        self.assertNotIn("stray_port", missing)  # resolves to a child, even an orphaned one
+        self.assertNotIn(PORT_1, section(report, "Devices missing or disabled"))
+        self.assertNotIn(PORT_2, section(report, "Devices missing or disabled"))
+
+    def test_disabled_child_reference(self):
+        text = (self.config / "automations.yaml").read_text().replace(PORT_2, EMPTY_PORT)
+        (self.config / "automations.yaml").write_text(text, encoding="utf-8")
+        _, report = self.run_main(dead)
+        self.assertEqual(summary_counts(report)["Devices disabled in the registry"], [1, 1])
+        self.assertIn(f"`{EMPTY_PORT}` (Port 3) | disabled by user |",
+                      section(report, "Devices missing or disabled"))
+
+    def test_orphans(self):
+        _, report = self.run_main(orphans)
+        counts = summary_counts(report)
+        self.assertEqual(counts["Child devices with no entities"], [1])
+        self.assertEqual(counts["Child devices whose parent is missing"], [1])
+        self.assertIn("| Port 3 | Test switch | netgear_x (Test network) |",
+                      section(report, "Child devices with no entities"))
+        self.assertIn(f"| Port 9 | `{GONE_PARENT}` | netgear_x (Test network) | 1 |",
+                      section(report, "Child devices whose parent is missing"))
+        empty = section(report, "Devices with no entities")
+        self.assertNotIn("Test switch", empty)
+        self.assertNotIn("Port", empty)
+        # Port 1 puts a device in the garage, so the area is no longer empty.
+        self.assertNotIn("Garage", section(report, "Areas with no devices or entities"))
+        self.assertIn("device 'Port 3' (child of 'Test switch')",
+                      section(report, "Entities and devices disabled by user"))
+
+    def test_duplicates_names_children(self):
+        path = self.config / "automations.yaml"
+        path.write_text(path.read_text() + textwrap.dedent(f"""\
+            - id: "1004"
+              alias: Port power off at night
+              triggers:
+                - trigger: time
+                  at: "23:00:00"
+              actions:
+                - action: switch.turn_off
+                  target:
+                    device_id: {PORT_2}
+            """), encoding="utf-8")
+        _, report = self.run_main(duplicates)
+        shared = section(report, "Entities acted on by more than one automation or script")
+        self.assertIn("| device 'Port 2 (Test switch)' | 2 |", shared)
+        self.assertNotIn("missing device", shared)
+
+    def test_literal_ips_in_child_devices(self):
+        children = [dict(CHILD_DEVICES[0], name="Port 1 (192.0.2.41)")] + CHILD_DEVICES[1:]
+        devices = DEVICES + [device(SWITCH_DEVICE, "Test switch", "e_net",
+                                    configuration_url="http://192.0.2.40/")]
+        self.write_storage("core.device_registry", {"devices": devices, "child_devices": children})
+        _, report = self.run_main(literal_ips)
+        urls = section(report, "Device configuration URLs")
+        self.assertIn("| Test switch | netgear_x | `192.0.2.40` |", urls)
+        self.assertIn("| Port 1 (192.0.2.41) | netgear_x | `192.0.2.41` |", urls)
+        # The integration has one device; its ports do not count.
+        self.assertEqual(snapshot.child_device_registry()[PORT_1]["config_entry_id"], "e_net")
 
 
 if __name__ == "__main__":

@@ -331,7 +331,7 @@ def main() -> int:
 
     entities = snapshot.entity_registry()
     names = snapshot.Names(
-        entities, snapshot.device_registry(), snapshot.area_registry(),
+        entities, snapshot.all_devices(), snapshot.area_registry(),
         {e["entry_id"]: e for e in snapshot.config_entries()},
     )
 

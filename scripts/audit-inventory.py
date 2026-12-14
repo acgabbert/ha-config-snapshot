@@ -61,10 +61,12 @@ def main() -> int:
 
     entities = snapshot.entity_registry()
     devices = snapshot.device_registry()
+    children = snapshot.child_device_registry(devices)
+    all_devices = {**devices, **children}
     areas = snapshot.area_registry()
     floors = {f["floor_id"]: f for f in snapshot.load_json("core.floor_registry")["floors"]}
     entries = {e["entry_id"]: e for e in snapshot.config_entries()}
-    names = Names(entities, devices, areas, entries)
+    names = Names(entities, all_devices, areas, entries)
     used = snapshot.usage()
 
     # References and action calls, grouped by owner.
@@ -94,15 +96,18 @@ def main() -> int:
     # Counts.
     entry_entities = Counter(e["config_entry_id"] for e in entities.values())
     entry_devices = Counter(d["config_entry_id"] for d in devices.values())
+    # Keyed by the regular device: a child device's entities roll up to its
+    # parent, so a switch counts the entities of all its ports.
     device_entities: dict[str, list[dict]] = defaultdict(list)
     for e in entities.values():
         if e["device_id"]:
-            device_entities[e["device_id"]].append(e)
+            device_entities[snapshot.rollup_device_id(all_devices, e["device_id"])].append(e)
+    device_children = Counter(c["parent_device_id"] for c in children.values())
 
     def entity_area(e: dict) -> str | None:
         if e.get("area_id"):
             return e["area_id"]
-        d = devices.get(e.get("device_id") or "")
+        d = all_devices.get(e.get("device_id") or "")
         return d.get("area_id") if d else None
 
     area_devices = Counter(d["area_id"] for d in devices.values())
@@ -149,6 +154,7 @@ def main() -> int:
         ("Floors", len(floors)),
         ("Areas", len(areas)),
         ("Devices", len(devices)),
+        ("Child devices (counted with their parent)", len(children)),
         ("Entities", len(entities)),
         ("Helpers", len(helpers)),
         ("Dashboards", len(dashboard_files)),
@@ -203,7 +209,10 @@ def main() -> int:
         "## Devices by area",
         "",
         "*Entities* is the device's registry entities, with how many are",
-        "disabled. Service entries (an integration's own device) are marked.",
+        "disabled, including those of its child devices (switch ports,",
+        "firewall policies; `child_devices` in the device registry), which",
+        "are not listed separately. Service entries (an integration's own",
+        "device) are marked.",
         "",
     ]
     for area_id in sorted({d["area_id"] for d in devices.values()},
@@ -219,6 +228,7 @@ def main() -> int:
                 "service" if d.get("entry_type") == "service" else "",
                 f"disabled by {d['disabled_by']}" if d["disabled_by"] else "",
                 f"via {names.device(d['via_device_id'])}" if d.get("via_device_id") else "",
+                f"{device_children[d['id']]} child devices" if device_children[d["id"]] else "",
             ) if n]
             rows.append([
                 names.device(d["id"]), names.entry(d["config_entry_id"]),

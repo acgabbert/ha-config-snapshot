@@ -141,13 +141,29 @@ def locations(refs) -> str:
     return "<br>".join(seen)
 
 
+def entity_device_refs(entities: dict[str, dict]) -> list[snapshot.Reference]:
+    """Each registry entity's `device_id`, as a reference located in the
+    entity registry file."""
+    path = snapshot.STORAGE / "core.entity_registry"
+    order = [e["entity_id"] for e in snapshot.load_json("core.entity_registry")["entities"]]
+    refs = []
+    for s in snapshot.iter_scalars(snapshot.compose(path), snapshot.rel(path)):
+        if (len(s.path) == 4 and s.path[:2] == ("data", "entities")
+                and s.path[3] == "device_id" and not s.is_key
+                and s.tag.endswith(":str") and s.value):
+            eid = order[s.path[2]]
+            refs.append(snapshot.Reference("device", s.value, s.file, s.line, f"`{eid}`", "device_id"))
+    return refs
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--check", action="store_true", help="exit 1 if anything is found")
     args = parser.parse_args()
 
     entities = snapshot.entity_registry()
-    devices = snapshot.device_registry()
+    # Devices and child devices: an entity or reference may name either.
+    devices = snapshot.all_devices()
     areas = snapshot.area_registry()
     yaml_defined = snapshot.yaml_defined_entities()
     known_ids = sorted(set(entities) | set(yaml_defined) | snapshot.BUILTIN_ENTITIES)
@@ -177,6 +193,7 @@ def main() -> int:
         if r.kind == "device" and r.target in devices and devices[r.target]["disabled_by"]
     ]
     missing_areas = [r for r in refs if r.kind == "area" and r.target not in areas]
+    entity_missing_devices = [r for r in entity_device_refs(entities) if r.target not in devices]
 
     scripts_root = snapshot.compose(snapshot.CONFIG / "scripts.yaml")
     yaml_scripts = {k.value for k, _ in getattr(scripts_root, "value", [])}
@@ -196,7 +213,9 @@ def main() -> int:
         "(including blueprint inputs), `scripts.yaml`, `scenes.yaml`, and every",
         "Lovelace dashboard. Entity IDs are found in reference keys and inside",
         "templates; entity registry IDs, which device triggers, conditions, and",
-        "actions use, are resolved through the registry. Actions are the literal",
+        "actions use, are resolved through the registry. Device IDs, there and",
+        "in each entity's registry entry, may name a device or a child device",
+        "(`child_devices`). Actions are the literal",
         "`domain.name` values of `action:`, `service:`, and `perform_action:`",
         "keys. Not scanned: blueprint",
         "definitions, `python_scripts/` (not captured), and entity IDs built",
@@ -212,6 +231,7 @@ def main() -> int:
         ("Entity registry IDs missing from the registry", missing_registry_ids),
         ("Devices missing from the registry", missing_devices),
         ("Devices disabled in the registry", disabled_devices),
+        ("Entities whose device is missing from the registry", entity_missing_devices),
         ("Areas missing from the registry", missing_areas),
         ("Actions with no provider", dead_actions),
         ("Actions not verifiable from the snapshot (informational)", unverified_actions),
@@ -288,6 +308,22 @@ def main() -> int:
         ],
     )
 
+    lines += [
+        "## Entities whose device is missing from the registry",
+        "",
+        "The entity's `device_id` names neither a device nor a child device",
+        "(`child_devices`, Home Assistant 2026.12 and later) in",
+        "`core.device_registry`. The entity is left attached to nothing.",
+        "",
+    ]
+    lines += table(
+        ["Device ID", "Entities"],
+        [
+            [f"`{t}`", locations(rs)]
+            for t, rs in grouped(entity_missing_devices, lambda r: r.target).items()
+        ],
+    )
+
     lines += ["## Areas missing from the registry", ""]
     lines += table(
         ["Area ID", "Referenced at"],
@@ -351,7 +387,7 @@ def main() -> int:
 
     problems = (
         missing or disabled or missing_registry_ids or missing_devices or disabled_devices or missing_areas
-        or dead_actions
+        or entity_missing_devices or dead_actions
     )
     return 1 if args.check and problems else 0
 
