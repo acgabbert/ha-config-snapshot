@@ -221,7 +221,7 @@ class Snapshot:
     config: Path
     entities: dict[str, dict]  # entity_id -> registry entry
     by_registry_id: dict[str, str]  # registry id -> entity_id
-    devices: dict[str, dict]
+    devices: dict[str, dict]  # devices and child devices, by id
     automations: dict[str, yaml.Node]  # automations.yaml id -> node
     scripts: dict[str, yaml.Node]  # scripts.yaml key -> node
     blueprint_cache: dict[tuple[str, str], yaml.Node | None] = field(default_factory=dict)
@@ -230,7 +230,11 @@ class Snapshot:
     def load(cls, config: Path) -> Snapshot:
         storage = config / ".storage"
         entities = {e["entity_id"]: e for e in _storage(storage, "core.entity_registry").get("entities", [])}
-        devices = {d["id"]: d for d in _storage(storage, "core.device_registry").get("devices", [])}
+        device_data = _storage(storage, "core.device_registry")
+        devices = {d["id"]: d for d in device_data.get("devices", [])}
+        # Child devices (HA 2026.12+) too, so an entity on a switch port
+        # resolves for area and label targets.
+        devices.update(snapshot.resolve_child_devices(devices, device_data.get("child_devices") or []))
         automations: dict[str, yaml.Node] = {}
         root = _compose(config / "automations.yaml")
         if isinstance(root, yaml.SequenceNode):

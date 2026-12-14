@@ -126,7 +126,7 @@ DROPPED_LISTS = {
 
 # Registry lists sorted by a stable ID so reordering is not a diff.
 REGISTRY_SORT = {
-    "core.device_registry": {"devices": "id"},
+    "core.device_registry": {"devices": "id", "child_devices": "id"},
     "core.entity_registry": {"entities": "id"},
     "core.area_registry": {"areas": "id"},
     "core.floor_registry": {"floors": "floor_id"},

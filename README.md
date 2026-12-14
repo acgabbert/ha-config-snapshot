@@ -70,7 +70,8 @@ importer's output so new files can be reviewed and added deliberately.
 - `.storage` device, entity, area, floor, and label registries; UI helpers
   (`input_*`, `counter`, `timer`, `schedule`); dashboards (`lovelace*`). JSON is
   pretty-printed with sorted keys, volatile fields are dropped, and registry
-  lists are sorted by ID. The registries' `deleted_devices` and
+  lists (including the device registry's `child_devices`) are sorted by ID.
+  The registries' `deleted_devices` and
   `deleted_entities` lists are dropped: HA purges them on its own schedule,
   so they would churn without any configuration change.
 - `.storage/core.config_entries` as a summary only
@@ -208,9 +209,20 @@ report's diff shows what the import fixed or broke.
 .venv/bin/python scripts/audit-literal-ips.py
 ```
 
+The audits read the device registry's `devices` and, from Home Assistant
+2026.12, its `child_devices`: switch ports, firewall policies, and similar
+sub-devices (UniFi uses them) that hold entities for a parent device. A
+child keeps its own name, area, and disabled state, and takes manufacturer,
+model, and integration from `parent_device_id`. Child devices are not
+counted or listed as devices; their entities count toward the parent, and
+an entity or reference that names a child resolves to it. Older snapshots
+have no `child_devices` key, which is read as an empty list. The runtime
+statistics resolve child devices the same way.
+
 - **Inventory** (`reports/inventory.md`): what the snapshot contains, with
   no findings. Integrations (config entries) with their device and entity
-  counts, areas, devices by area with entity counts, entities by domain,
+  counts, areas, devices by area with entity counts (a parent's count
+  includes its child devices' entities), entities by domain,
   helpers (UI helpers and derived entities such as template, min/max, and
   utility meter) with how many things use each, dashboards, and every
   automation, script, and scene with its triggers, the actions it calls,
@@ -223,7 +235,9 @@ report's diff shows what the import fixed or broke.
   entity, unless the registry has an entity by that ID. Device triggers,
   conditions, and actions name their entity by registry ID (32 hex
   characters) rather than entity ID; these are resolved through the entity
-  registry, and an ID that matches no entry is its own finding. Also actions
+  registry, and an ID that matches no entry is its own finding. A device ID,
+  in a reference or in an entity's registry entry, may name a device or a
+  child device; one that names neither is a finding. Also actions
   (`action:` / `service:` / `perform_action:`) that nothing provides: phone
   notify actions with no matching `mobile_app` device, scripts and
   `rest_command`s that do not exist, and domains with no loaded integration.
@@ -232,8 +246,10 @@ report's diff shows what the import fixed or broke.
   YAML or `.storage` source is gone (deleted automations, scripts, and
   helpers; removed or commented-out YAML platforms; energy cost sensors
   whose metered entity was removed), helpers, scripts, and scenes nothing
-  uses, disabled integrations, user-disabled entities and devices, and
-  empty devices and areas. Cleanup candidates, not faults. `--check` exits 1
+  uses, disabled integrations, user-disabled entities and devices, empty
+  devices and areas, child devices with no entities, and child devices
+  whose `parent_device_id` is not in the registry. Cleanup candidates, not
+  faults. `--check` exits 1
   if stale registry entries are found.
 - **Duplicates and overlaps** (`reports/duplicates.md`): automations,
   scripts, and YAML-defined entities whose definitions are identical apart
@@ -250,7 +266,8 @@ report's diff shows what the import fixed or broke.
   summary. `--check` exits 1 if identical items are found.
 - **Literal IPs** (`reports/literal-ips.md`): hard-coded IPv4 addresses,
   useful before a re-addressing or VLAN change. Scans the top-level YAML
-  files, dashboards, device configuration URLs, integration titles, and
+  files, dashboards, device and child device registry entries (configuration
+  URLs, names), integration titles, and
   ESPHome node configs (static IPs, gateways, `use_address`). One row per
   address with the HA device it belongs to, then a table per source.
   Integration host settings are not captured, so an integration set up by IP

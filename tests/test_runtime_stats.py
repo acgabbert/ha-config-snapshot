@@ -375,6 +375,48 @@ class PresenceRule(Base):
         )
 
 
+
+class ChildDeviceTargets(Base):
+    """Entities on child devices (HA 2026.12 `child_devices`) resolve for
+    area, label, and device targets."""
+
+    SWITCH, PORT = "ac" * 16, "a1" * 16
+
+    def setUp(self):
+        super().setUp()
+        registry = self.config / ".storage" / "core.device_registry"
+        registry.write_text(json.dumps({"data": {
+            "devices": [{"id": self.SWITCH, "name": "Test switch", "area_id": "rack",
+                         "labels": [], "manufacturer": "Example Networks"}],
+            "child_devices": [{"id": self.PORT, "name": "Port 1", "area_id": "office",
+                               "labels": ["poe"], "parent_device_id": self.SWITCH,
+                               "config_entry_id": None}],
+        }}))
+        path = self.config / ".storage" / "core.entity_registry"
+        doc = json.loads(path.read_text())
+        doc["data"]["entities"].append(dict(
+            registry_entry("device_tracker.port_client", "c7", "mobile_app"), device_id=self.PORT))
+        path.write_text(json.dumps(doc))
+        self.resolver = rs.Resolver(rs.Snapshot.load(self.config))
+
+    def test_snapshot_includes_children(self):
+        port = self.resolver.snap.devices[self.PORT]
+        self.assertEqual((port["area_id"], port["manufacturer"]), ("office", "Example Networks"))
+
+    def test_targets(self):
+        target = self.resolver.target_entities
+        self.assertEqual(list(target("area_id", "office")), ["device_tracker.port_client"])
+        self.assertEqual(list(target("area_id", "rack")), [])  # the child keeps its own area
+        self.assertEqual(list(target("label_id", "poe")), ["device_tracker.port_client"])
+        self.assertEqual(list(target("device_id", self.PORT)), ["device_tracker.port_client"])
+
+    def test_registry_without_child_devices_key(self):
+        registry = self.config / ".storage" / "core.device_registry"
+        registry.write_text(json.dumps({"data": {"devices": []}}))
+        snap = rs.Snapshot.load(self.config)
+        self.assertEqual(snap.devices, {})
+        self.assertEqual(list(rs.Resolver(snap).target_entities("area_id", "office")), [])
+
 class UnreadableCallees(Base):
     """A linked item whose calls cannot be read suppresses every script."""
 

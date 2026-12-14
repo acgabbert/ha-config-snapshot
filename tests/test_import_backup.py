@@ -420,6 +420,17 @@ class Normalization(unittest.TestCase):
         parsed = json.loads(importer.normalize_storage("core.device_registry", json.dumps(doc).encode()))
         self.assertEqual(parsed, {"data": {"devices": [{"id": "1"}, {"id": "2"}]}})
 
+    def test_device_registry_sorts_child_devices(self):
+        doc = {"data": {
+            "devices": [{"id": "p"}],
+            "child_devices": [{"id": "c2", "parent_device_id": "p"},
+                              {"id": "c1", "parent_device_id": "p"}],
+        }}
+        out = importer.normalize_storage("core.device_registry", json.dumps(doc).encode())
+        self.assertEqual([c["id"] for c in json.loads(out)["data"]["child_devices"]], ["c1", "c2"])
+        doc["data"]["child_devices"].reverse()
+        self.assertEqual(importer.normalize_storage("core.device_registry", json.dumps(doc).encode()), out)
+
     def test_other_storage_keeps_lists(self):
         doc = {"data": {"items": [{"id": "b"}, {"id": "a"}], "deleted_devices": [1]}}
         parsed = json.loads(importer.normalize_storage("input_boolean", json.dumps(doc).encode()))

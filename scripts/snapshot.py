@@ -181,7 +181,67 @@ def entity_registry() -> dict[str, dict]:
 
 
 def device_registry() -> dict[str, dict]:
+    """Regular devices only, keyed by ID.
+
+    Child devices (see child_device_registry) are left out on purpose: they
+    have no manufacturer, model, or identifiers of their own, Home Assistant
+    shows them under their parent, and counting them as devices would
+    inflate every per-integration and per-area device count. Use
+    all_devices() to resolve an arbitrary `device_id`.
+    """
     return {d["id"]: d for d in load_json("core.device_registry")["devices"]}
+
+
+# Fields a child device takes from its parent rather than carrying itself.
+CHILD_ROLLUP_KEYS = ("manufacturer", "model", "config_entry_id")
+
+
+def resolve_child_devices(devices: dict[str, dict], children: list[dict]) -> dict[str, dict]:
+    """Child devices keyed by ID, each completed from its parent.
+
+    Home Assistant 2026.12 added `child_devices` to the device registry
+    (switch ports, firewall policies). A child keeps its own name, area,
+    disabled state, and labels, and takes manufacturer, model, and config
+    entry from `parent_device_id`. Its own config entry is kept as
+    `own_config_entry_id`. When the parent is missing, the child's own
+    values are kept and `parent_missing` is set.
+    """
+    out = {}
+    for c in children:
+        parent = devices.get(c.get("parent_device_id") or "")
+        d = {
+            "manufacturer": None, "model": None, "identifiers": [], "connections": [],
+            "via_device_id": None, "entry_type": None,
+            **c,
+            "own_config_entry_id": c.get("config_entry_id"),
+            "parent_missing": parent is None,
+        }
+        if parent:
+            for key in CHILD_ROLLUP_KEYS:
+                d[key] = parent.get(key)
+        out[c["id"]] = d
+    return out
+
+
+def child_device_registry(devices: dict[str, dict] | None = None) -> dict[str, dict]:
+    """Child devices, resolved against their parents; empty before HA 2026.12."""
+    data = load_json("core.device_registry")
+    if devices is None:
+        devices = {d["id"]: d for d in data["devices"]}
+    return resolve_child_devices(devices, data.get("child_devices") or [])
+
+
+def all_devices() -> dict[str, dict]:
+    """Devices and child devices together, for resolving an entity's or a
+    reference's `device_id`. Child entries carry `parent_device_id`."""
+    devices = device_registry()
+    return {**devices, **child_device_registry(devices)}
+
+
+def rollup_device_id(devices: dict[str, dict], device_id: str | None) -> str | None:
+    """The regular device a `device_id` belongs to: a child's parent, or itself."""
+    d = devices.get(device_id or "")
+    return (d.get("parent_device_id") or device_id) if d else device_id
 
 
 def area_registry() -> dict[str, dict]:
@@ -562,10 +622,16 @@ class Names:
         self.by_registry_id = {e["id"]: eid for eid, e in entities.items()}
 
     def device(self, device_id: str) -> str:
+        """A device's name. A child device is qualified by its parent, so
+        "Port 1" on two switches stays two names."""
         d = self.devices.get(device_id)
         if not d:
             return f"missing device `{device_id[:8]}…`"
-        return d.get("name_by_user") or d.get("name") or device_id
+        name = d.get("name_by_user") or d.get("name") or device_id
+        parent = self.devices.get(d.get("parent_device_id") or "")
+        if parent:
+            name += f" ({parent.get('name_by_user') or parent.get('name') or parent['id']})"
+        return name
 
     def entity(self, value: str) -> str:
         """An entity ID, or a registry ID (as device triggers use) resolved to one."""

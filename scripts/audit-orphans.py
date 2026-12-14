@@ -2,8 +2,9 @@
 """Report things that exist in Home Assistant but nothing provides or uses.
 
 The reverse of audit-dead-references.py: registry entries whose source is
-gone, helpers and scripts nothing calls, disabled integrations, and empty
-devices, areas, and floors. Each one is a cleanup candidate, not a fault.
+gone, helpers and scripts nothing calls, disabled integrations, empty
+devices, areas, and floors, and child devices that are empty or have lost
+their parent. Each one is a cleanup candidate, not a fault.
 
 Reads only the snapshot in config/ and writes reports/orphans.md.
 Never connects to Home Assistant.
@@ -158,6 +159,8 @@ def main() -> int:
 
     entities = snapshot.entity_registry()
     devices = snapshot.device_registry()
+    children = snapshot.child_device_registry(devices)
+    all_devices = {**devices, **children}
     areas = snapshot.area_registry()
     floors = {f["floor_id"]: f for f in snapshot.load_json("core.floor_registry")["floors"]}
     entries = {e["entry_id"]: e for e in snapshot.config_entries()}
@@ -188,17 +191,30 @@ def main() -> int:
         if e["disabled_by"] == "user"
     ]
     user_disabled_devices = [
-        d for d in sorted(devices.values(), key=device_name)
+        d for d in sorted(all_devices.values(), key=device_name)
         if d["disabled_by"] == "user"
     ]
 
+    # A child device's entities count for its parent too: a switch whose
+    # entities all sit on its ports is not empty.
     device_entities = Counter(e["device_id"] for e in entities.values() if e["device_id"])
+    for c in children.values():
+        device_entities[c["parent_device_id"]] += device_entities[c["id"]]
     empty_devices = [
         d for d in sorted(devices.values(), key=device_name)
         if not device_entities[d["id"]]
     ]
+    # Child devices exist only to hold entities, so an empty one is left
+    # over; one whose parent is gone is detached from any device.
+    empty_children = [
+        c for c in sorted(children.values(), key=device_name)
+        if not device_entities[c["id"]] and not c["parent_missing"]
+    ]
+    parentless_children = [
+        c for c in sorted(children.values(), key=device_name) if c["parent_missing"]
+    ]
 
-    area_devices = Counter(d["area_id"] for d in devices.values() if d["area_id"])
+    area_devices = Counter(d["area_id"] for d in all_devices.values() if d["area_id"])
     area_entities = Counter(e["area_id"] for e in entities.values() if e["area_id"])
     empty_areas = [
         a for a in sorted(areas.values(), key=lambda a: a["name"])
@@ -239,6 +255,8 @@ def main() -> int:
         ("Entities disabled by user", user_disabled),
         ("Devices disabled by user", user_disabled_devices),
         ("Devices with no entities (informational)", empty_devices),
+        ("Child devices with no entities", empty_children),
+        ("Child devices whose parent is missing", parentless_children),
         ("Areas with no devices or entities", empty_areas),
         ("Floors with no areas", empty_floors),
         ("Registry entries not verifiable from the snapshot (informational)",
@@ -344,7 +362,10 @@ def main() -> int:
             for e in user_disabled
         ]
         + [
-            [f"device '{device_name(d)}'", entry_label(d["config_entry_id"]), ""]
+            [f"device '{device_name(d)}'"
+             + (f" (child of '{device_name(devices[d['parent_device_id']])}')"
+                if d.get("parent_device_id") in devices else ""),
+             entry_label(d["config_entry_id"]), ""]
             for d in user_disabled_devices
         ],
     )
@@ -354,7 +375,8 @@ def main() -> int:
         "",
         "Often expected: bridges, hubs, and service devices that only parent",
         "other devices. A leaf device with no entities is usually left over",
-        "from a re-pair.",
+        "from a re-pair. Entities on a device's child devices count as its",
+        "own.",
         "",
     ]
     lines += table(
@@ -366,6 +388,43 @@ def main() -> int:
                 str(sum(1 for x in devices.values() if x["via_device_id"] == d["id"])),
             ]
             for d in empty_devices
+        ],
+    )
+
+    lines += [
+        "## Child devices with no entities",
+        "",
+        "Child devices (`child_devices` in the device registry: switch ports,",
+        "firewall policies) exist only to hold entities. One with none is",
+        "usually left over after the port or policy was removed.",
+        "",
+    ]
+    lines += table(
+        ["Child device", "Parent", "Integration"],
+        [
+            [device_name(c), device_name(devices[c["parent_device_id"]]),
+             entry_label(c["config_entry_id"])]
+            for c in empty_children
+        ],
+    )
+
+    lines += [
+        "## Child devices whose parent is missing",
+        "",
+        "`parent_device_id` names no device in the registry, so the child and",
+        "its entities belong to nothing. Check the integration in Home",
+        "Assistant; the parent may have been removed while its children stayed.",
+        "",
+    ]
+    child_entities = Counter(
+        e["device_id"] for e in entities.values() if e["device_id"] in children
+    )
+    lines += table(
+        ["Child device", "Missing parent", "Integration", "Entities"],
+        [
+            [device_name(c), f"`{c['parent_device_id']}`",
+             entry_label(c["config_entry_id"]), str(child_entities[c["id"]])]
+            for c in parentless_children
         ],
     )
 

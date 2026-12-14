@@ -104,13 +104,18 @@ def yaml_hits():
 
 
 def device_hits(devices):
+    """Addresses in device and child device (`child_devices`) entries.
+
+    `devices` must include child devices (snapshot.all_devices()).
+    """
     path = snapshot.STORAGE / "core.device_registry"
     root = snapshot.compose(path)
-    ids = [d["id"] for d in snapshot.load_json("core.device_registry")["devices"]]
+    data = snapshot.load_json("core.device_registry")
+    ids = {key: [d["id"] for d in data.get(key) or []] for key in ("devices", "child_devices")}
     for s in snapshot.iter_scalars(root, snapshot.rel(path)):
-        if len(s.path) < 3 or s.path[:2] != ("data", "devices"):
+        if len(s.path) < 3 or s.path[0] != "data" or s.path[1] not in ids:
             continue
-        device_id = ids[s.path[2]]
+        device_id = ids[s.path[1]][s.path[2]]
         for ip, port in find_ips(s):
             yield Hit(ip, port, "device", s.file, s.line, s.key or "",
                       device_name(devices[device_id]), device_id=device_id)
@@ -139,6 +144,7 @@ def esphome_hits(devices, entries):
     by_name = {
         d["name"]: d["id"] for d in devices.values()
         if d["config_entry_id"] in esphome_entries and d.get("name")
+        and not d.get("parent_device_id")
     }
     for path in sorted(base.rglob("*.yaml")):
         if path.name == "secrets.yaml":
@@ -206,12 +212,14 @@ def main() -> int:
     )
     args = parser.parse_args()
 
-    devices = snapshot.device_registry()
+    # Child devices resolve too, but only regular devices count toward an
+    # integration's devices: a switch with 48 ports is still one device.
+    devices = snapshot.all_devices()
     entry_list = snapshot.config_entries()
     entries = {e["entry_id"]: e for e in entry_list}
     entry_devices: dict[str, list[str]] = defaultdict(list)
     for d in devices.values():
-        if d["config_entry_id"]:
+        if d["config_entry_id"] and not d.get("parent_device_id"):
             entry_devices[d["config_entry_id"]].append(d["id"])
     reservations = load_reservations(args.reservations) if args.reservations else None
 
